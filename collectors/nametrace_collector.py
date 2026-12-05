@@ -23,6 +23,21 @@ def _merge_nationalities(first: list[dict], last: list[dict]) -> list[dict]:
     )[:5]
 
 
+def _api_error(resp: httpx.Response, api_name: str) -> str | None:
+    """Error message for a failed call, None on success."""
+    if resp.status_code == 200:
+        return None
+    if resp.status_code == 429:
+        return f"{api_name} rate limit reached (free tier: 100 req/day)"
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and "error" in body:
+        return f"{api_name} error: {body['error']}"
+    return f"{api_name} HTTP {resp.status_code}"
+
+
 async def fetch_nametrace(first_name: str, last_name: str | None = None) -> dict:
     async with httpx.AsyncClient(timeout=10) as client:
         tasks = [
@@ -33,6 +48,12 @@ async def fetch_nametrace(first_name: str, last_name: str | None = None) -> dict
             tasks.append(client.get(NATIONALIZE_API, params={"name": last_name}))
         results = await asyncio.gather(*tasks)
 
+    # Each API fails on its own: keep what succeeded, report what didn't.
+    api_names = ["genderize.io", "nationalize.io", "nationalize.io (last name)"]
+    errors = [e for e in (_api_error(r, n) for r, n in zip(results, api_names)) if e]
+    if len(errors) == len(results):
+        raise RuntimeError("; ".join(errors))
+
     gender_data = results[0].json() if results[0].status_code == 200 else {}
     nation_first = results[1].json().get("country", []) if results[1].status_code == 200 else []
 
@@ -42,11 +63,14 @@ async def fetch_nametrace(first_name: str, last_name: str | None = None) -> dict
     else:
         nationalities = nation_first[:5]
 
-    return {
+    data = {
         "gender": gender_data.get("gender"),
         "gender_probability": gender_data.get("probability"),
         "nationalities": nationalities,
     }
+    if errors:
+        data["errors"] = errors
+    return data
 
 
 class NameTraceCollector(BaseCollector):
